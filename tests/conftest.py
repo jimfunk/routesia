@@ -22,6 +22,7 @@ from routesia.cli import CLI
 from routesia.config.provider import ConfigProvider
 from routesia.mqtt import MQTT
 from routesia.netfilter.nftables import Nftables
+from routesia.netfilter.provider import NetfilterProvider
 from routesia.rpc import RPC
 from routesia.rpcclient import RPCClient
 from routesia.rtnetlink.provider import IPRouteProvider
@@ -397,6 +398,20 @@ def eventwatcher(service):
 
 
 @pytest.fixture
+def wait_until():
+    async def waiter(fn, interval=0.1, timeout=1):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        result = fn()
+        while not result and loop.time() < deadline:
+            await asyncio.sleep(interval)
+            result = fn()
+        return result
+
+    return waiter
+
+
+@pytest.fixture
 def wait_for_event(service):
     @asynccontextmanager
     async def waiter(event_class):
@@ -415,6 +430,7 @@ def wait_for_event(service):
 class MockMQTTClient:
     def __init__(self, broker, *args, **kwargs):
         self.broker = broker
+        self.server_alive = True
 
     def subscribe(self, topic, qos=0):
         self.broker.subscribe(self, topic)
@@ -423,9 +439,11 @@ class MockMQTTClient:
         self.broker.publish(topic, payload)
 
     def connect(self, host, port=1883, keepalive=60, bind_address=""):
+        if not self.server_alive:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
         cb = getattr(self, "on_connect", None)
         if cb:
-            cb(self, None, 0, 0)
+            asyncio.get_running_loop().call_soon(cb, self, None, 0, 0)
 
     def loop_read(self):
         pass
@@ -477,7 +495,8 @@ class MockMQTTBroker:
         self.running = False
         if self.task:
             self.task.cancel()
-            await self.task
+            with suppress(asyncio.CancelledError):
+                await self.task
             self.task = None
 
 
@@ -487,8 +506,20 @@ def mqttbroker():
 
 
 @pytest.fixture
-def mqtt_deps(service, mqttbroker):
-    service.add_provider(MQTT, client=mqttbroker.get_client)
+def mqtt_client(mqttbroker):
+    return mqttbroker.get_client()
+
+
+@pytest.fixture
+def mqtt_deps(service, mqtt_client):
+    service.add_provider(
+        MQTT,
+        client=lambda: mqtt_client,
+        initial_backoff_delay=0.01,
+        max_backoff_delay=0.01,
+        loop_interval=0.01,
+        connect_timeout=0.01,
+    )
     return True
 
 
@@ -561,6 +592,19 @@ def config_provider_deps(service, rpc_deps, tmp_path):
 @pytest.fixture
 def config_provider(service, config_provider_deps):
     return service.get_provider(ConfigProvider)
+
+
+@pytest.fixture
+def netfilter_provider_deps(
+    service, iproute_provider_deps, config_provider_deps, rpc_deps
+):
+    service.add_provider(NetfilterProvider)
+    return True
+
+
+@pytest.fixture
+def netfilter_provider(service, netfilter_provider_deps):
+    return service.get_provider(NetfilterProvider)
 
 
 @pytest.fixture

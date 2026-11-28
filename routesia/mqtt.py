@@ -22,11 +22,47 @@ class MQTTEvent(Event):
     payload: bytes = None
 
 
+class MQTTState(IntEnum):
+    STOPPED = 0
+    CONNECTING = 1
+    WAIT_CONNECT = 2
+    BACKOFF = 3
+    CONNECTED = 4
+
+
 class MQTT(Provider):
-    def __init__(self, host='localhost', port=1883, client=mqtt.Client):
+    """
+    Handles a connection to an MQTT broker.
+
+    STOPPED -> start() -> CONNECTING
+    CONNECTING -> connect() fails -> BACKOFF
+    CONNECTING -> connect() succeeds -> WAIT_CONNECT
+    WAIT_CONNECT -> on_connect(rc=0) -> CONNECTED
+    WAIT_CONNECT -> on_connect(rc!=0) -> BACKOFF
+    WAIT_CONNECT -> on_disconnect() -> BACKOFF
+    WAIT_CONNECT -> timeout -> BACKOFF
+    CONNECTED -> on_disconnect() -> CONNECTING
+    BACKOFF -> delay elapses -> CONNECTING
+    ANY -> stop() -> STOPPED
+    """
+
+    def __init__(
+        self,
+        host='localhost',
+        port=1883,
+        client=mqtt.Client,
+        initial_backoff_delay=1,
+        max_backoff_delay=60,
+        loop_interval=1,
+        connect_timeout=10,
+    ):
         super().__init__()
         self.host = host
         self.port = port
+        self.initial_backoff_delay = initial_backoff_delay
+        self.max_backoff_delay = max_backoff_delay
+        self.loop_interval = loop_interval
+        self.connect_timeout = connect_timeout
         self.subscribers = {}
         self.loop = asyncio.get_running_loop()
         self.client = client()
@@ -38,18 +74,26 @@ class MQTT(Provider):
         self.client.on_disconnect = self.on_disconnect
         self.client.on_message = self.on_message
         self.client_task: asyncio.Task | None = None
-        self.connected = False
-        self.connect_future = self.loop.create_future()
+        self.state = MQTTState.STOPPED
+        self.connected_event = asyncio.Event()
+        self.consecutive_failure_count = 0
         self.messagequeue = asyncio.Queue()
+
+    @property
+    def backoff_delay(self):
+        """
+        Get the current backoff delay in seconds.
+        """
+        failures = max(self.consecutive_failure_count - 1, 0)
+        return min(
+            self.initial_backoff_delay * 2 ** failures, self.max_backoff_delay
+        )
 
     async def wait_connect(self):
         """
         Wait for client to connect. If it is already connected, return immediately.
         """
-        if self.connect_future:
-            if self.connect_future.done():
-                return
-            await self.connect_future
+        await self.connected_event.wait()
 
     def on_socket_open(self, client, userdata, sock):
         self.loop.add_reader(sock, self.handle_socket_read)
@@ -70,15 +114,30 @@ class MQTT(Provider):
         self.loop.remove_writer(sock)
 
     def on_connect(self, client, obj, flags, rc):
+        if self.state != MQTTState.WAIT_CONNECT:
+            logger.warning("Ignoring CONNACK in state %s", self.state.name)
+            return
+        if rc:
+            logger.warning("Connection refused by MQTT broker: %s", rc)
+            self.consecutive_failure_count += 1
+            self.state = MQTTState.BACKOFF
+            return
+
         logger.info("Connected to MQTT broker")
-        self.connected = True
+        self.state = MQTTState.CONNECTED
+        self.consecutive_failure_count = 0
         for topic in self.subscribers:
             self.client.subscribe(topic)
-        self.connect_future.set_result(True)
+        self.connected_event.set()
 
     def on_disconnect(self, client, obj, rc):
         logger.info("Disconnected from MQTT broker")
-        self.connected = False
+        if self.state == MQTTState.CONNECTED:
+            self.connected_event.clear()
+            self.state = MQTTState.CONNECTING
+        elif self.state == MQTTState.WAIT_CONNECT:
+            self.consecutive_failure_count += 1
+            self.state = MQTTState.BACKOFF
 
     def on_message(self, client, obj, message):
         logger.debug(f"Received {message.topic}")
@@ -89,7 +148,7 @@ class MQTT(Provider):
             self.subscribers[topic].append(callback)
         else:
             self.subscribers[topic] = [callback]
-            if self.connected:
+            if self.state == MQTTState.CONNECTED:
                 self.client.subscribe(topic)
 
     def publish(self, topic, **kwargs):
@@ -109,10 +168,15 @@ class MQTT(Provider):
         """
         Start MQTT client.
         """
-        self.client.connect(self.host, port=self.port)
+        if self.state != MQTTState.STOPPED:
+            return
+        self.state = MQTTState.CONNECTING
+        self.connected_event.clear()
         self.client_task = self.loop.create_task(self.client_loop(), name="MQTT provider client task")
 
     async def stop(self):
+        self.state = MQTTState.STOPPED
+        self.connected_event.clear()
         if self.client_task:
             self.client_task.cancel()
             await self.client_task
@@ -121,10 +185,36 @@ class MQTT(Provider):
     async def client_loop(self):
         try:
             while True:
-                ret = self.client.loop_misc()
-                if ret != mqtt.MQTT_ERR_SUCCESS:
-                    logger.error(f"MQTT loop error: {mqtt.error_string(ret)}")
-                await asyncio.sleep(2)
+                if self.state == MQTTState.STOPPED:
+                    return
+                elif self.state == MQTTState.CONNECTING:
+                    try:
+                        self.client.connect(self.host, port=self.port)
+                    except OSError as e:
+                        logger.warning(
+                            "Could not connect to MQTT broker %s:%s: %s",
+                            self.host,
+                            self.port,
+                            e,
+                        )
+                        self.consecutive_failure_count += 1
+                        self.state = MQTTState.BACKOFF
+                    else:
+                        self.state = MQTTState.WAIT_CONNECT
+                elif self.state == MQTTState.BACKOFF:
+                    await asyncio.sleep(self.backoff_delay)
+                    self.state = MQTTState.CONNECTING
+                elif self.state == MQTTState.CONNECTED:
+                    ret = self.client.loop_misc()
+                    if ret != mqtt.MQTT_ERR_SUCCESS:
+                        logger.error(f"MQTT loop error: {mqtt.error_string(ret)}")
+                    await asyncio.sleep(self.loop_interval)
+                elif self.state == MQTTState.WAIT_CONNECT:
+                    await asyncio.sleep(self.connect_timeout)
+                    if self.state == MQTTState.WAIT_CONNECT:
+                        logger.warning("Timed out waiting for CONNACK")
+                        self.consecutive_failure_count += 1
+                        self.state = MQTTState.BACKOFF
         except asyncio.CancelledError:
             pass
 

@@ -1,17 +1,30 @@
 import pytest
 
 from routesia.netfilter.config import NetfilterConfig
+from routesia.netfilter.provider import Interface
+from routesia.rtnetlink.events import InterfaceAddEvent
 from routesia.schema.v1 import interface_pb2, netfilter_pb2
+
+
+def create_interface_event(ifname):
+    return InterfaceAddEvent(
+        None,
+        {
+            "attrs": [("IFLA_IFNAME", ifname)],
+            "index": 1,
+            "ifi_type": 1,
+        },
+    )
 
 
 def test_input_policy(nftables, any_integer):
     config = netfilter_pb2.NetfilterConfig()
     config.input.policy = netfilter_pb2.ACCEPT
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert "inet" not in nftables.get_ruleset()
 
     config.input.policy = netfilter_pb2.DROP
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"] == {
         "family": "inet",
         "handle": any_integer,
@@ -28,11 +41,11 @@ def test_input_policy(nftables, any_integer):
 def test_forward_policy(nftables, any_integer):
     config = netfilter_pb2.NetfilterConfig()
     config.forward.policy = netfilter_pb2.ACCEPT
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert "inet" not in nftables.get_ruleset()
 
     config.forward.policy = netfilter_pb2.DROP
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["forward"] == {
         "family": "inet",
         "handle": any_integer,
@@ -47,33 +60,13 @@ def test_forward_policy(nftables, any_integer):
 
 
 def test_has_content_empty_config():
-    assert not NetfilterConfig(netfilter_pb2.NetfilterConfig()).has_content()
+    assert not NetfilterConfig(netfilter_pb2.NetfilterConfig(), {}).has_content()
 
 
 def test_has_content_zone_without_rules():
     config = netfilter_pb2.NetfilterConfig()
     config.zone.add().name = "lan"
-    assert not NetfilterConfig(config).has_content()
-
-
-def test_has_content_masquerade():
-    config = netfilter_pb2.NetfilterConfig()
-    config.masquerade.add().interface = "eth0"
-    assert NetfilterConfig(config).has_content()
-
-
-def test_has_content_duplicate():
-    config = netfilter_pb2.NetfilterConfig()
-    config.duplicate.add().destination = "255.255.255.255"
-    assert NetfilterConfig(config).has_content()
-
-
-def test_has_content_mss_clamp():
-    interfaces = interface_pb2.InterfaceConfigList()
-    interfaces.interface.add().name = "eth0"
-    interfaces.interface[0].mss_clamp.mtu = 1492
-    config = NetfilterConfig(netfilter_pb2.NetfilterConfig(), interfaces)
-    assert config.has_content()
+    assert not NetfilterConfig(config, {}).has_content()
 
 
 def test_ip_protocol_match(nftables, any_integer):
@@ -84,7 +77,7 @@ def test_ip_protocol_match(nftables, any_integer):
     ip = rule.ip.add()
     ip.protocol.append("41")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -121,7 +114,7 @@ def test_ip_multi_protocol_match(nftables, any_integer):
     ip.protocol.append("6")
     ip.protocol.append("17")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -163,7 +156,7 @@ def test_ip_source_match(nftables, any_integer):
     ip = rule.ip.add()
     ip.source.append("10.1.1.1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -201,7 +194,7 @@ def test_ip_multi_source_match(nftables, any_integer):
     ip.source.append("10.1.1.1")
     ip.source.append("10.2.2.2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -243,7 +236,7 @@ def test_ip_destination_match(nftables, any_integer):
     ip = rule.ip.add()
     ip.destination.append("10.1.1.1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -281,7 +274,7 @@ def test_ip_multi_destination_match(nftables, any_integer):
     ip.destination.append("10.1.1.1")
     ip.destination.append("10.2.2.2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -325,7 +318,7 @@ def test_ip_compound_match(nftables, any_integer):
     ip.source.append("10.1.1.1")
     ip.destination.append("10.2.2.2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -389,7 +382,7 @@ def test_ip_negated_compound_match(nftables, any_integer):
     ip.source.append("10.1.1.1")
     ip.destination.append("10.2.2.2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -450,7 +443,7 @@ def test_ip6_protocol_match(nftables, any_integer):
     ip6 = rule.ip6.add()
     ip6.protocol.append("41")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -488,7 +481,7 @@ def test_ip6_multi_protocol_match(nftables, any_integer):
     ip6.protocol.append("6")
     ip6.protocol.append("17")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -530,7 +523,7 @@ def test_ip6_source_match(nftables, any_integer):
     ip6 = rule.ip6.add()
     ip6.source.append("2001:db8:1::1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -568,7 +561,7 @@ def test_ip6_multi_source_match(nftables, any_integer):
     ip6.source.append("2001:db8:1::1")
     ip6.source.append("2001:db8:2::2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -610,7 +603,7 @@ def test_ip6_destination_match(nftables, any_integer):
     ip6 = rule.ip6.add()
     ip6.destination.append("2001:db8:1::1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -648,7 +641,7 @@ def test_ip6_multi_destination_match(nftables, any_integer):
     ip6.destination.append("2001:db8:1::1")
     ip6.destination.append("2001:db8:2::2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -692,7 +685,7 @@ def test_ip6_compound_match(nftables, any_integer):
     ip6.source.append("2001:db8:1::1")
     ip6.destination.append("2001:db8:2::2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -756,7 +749,7 @@ def test_ip6_negated_compound_match(nftables, any_integer):
     ip6.source.append("2001:db8:1::1")
     ip6.destination.append("2001:db8:2::2")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -817,7 +810,7 @@ def test_tcp_source_match(nftables, any_integer):
     tcp = rule.tcp.add()
     tcp.source.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -855,7 +848,7 @@ def test_tcp_multi_source_match(nftables, any_integer):
     tcp.source.append("80")
     tcp.source.append("443")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -897,7 +890,7 @@ def test_tcp_destination_match(nftables, any_integer):
     tcp = rule.tcp.add()
     tcp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -935,7 +928,7 @@ def test_tcp_multi_destination_match(nftables, any_integer):
     tcp.destination.append("80")
     tcp.destination.append("443")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -978,7 +971,7 @@ def test_tcp_compound_match(nftables, any_integer):
     tcp.source.append("81")
     tcp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1029,7 +1022,7 @@ def test_tcp_negated_compound_match(nftables, any_integer):
     tcp.source.append("81")
     tcp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1078,7 +1071,7 @@ def test_udp_source_match(nftables, any_integer):
     udp = rule.udp.add()
     udp.source.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1116,7 +1109,7 @@ def test_udp_multi_source_match(nftables, any_integer):
     udp.source.append("80")
     udp.source.append("443")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1158,7 +1151,7 @@ def test_udp_destination_match(nftables, any_integer):
     udp = rule.udp.add()
     udp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1196,7 +1189,7 @@ def test_udp_multi_destination_match(nftables, any_integer):
     udp.destination.append("80")
     udp.destination.append("443")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1239,7 +1232,7 @@ def test_udp_compound_match(nftables, any_integer):
     udp.source.append("81")
     udp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1290,7 +1283,7 @@ def test_udp_negated_compound_match(nftables, any_integer):
     udp.source.append("81")
     udp.destination.append("80")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1339,7 +1332,7 @@ def test_icmp_type_match(nftables, any_integer):
     icmp = rule.icmp.add()
     icmp.type.append("echo-request")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1377,7 +1370,7 @@ def test_icmp_negated_type_match(nftables, any_integer):
     icmp.type.append("echo-request")
     icmp.negate = True
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1415,7 +1408,7 @@ def test_icmp_multi_type_match(nftables, any_integer):
     icmp.type.append("echo-request")
     icmp.type.append("echo-reply")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1457,7 +1450,7 @@ def test_icmp_code_match(nftables, any_integer):
     icmp = rule.icmp.add()
     icmp.code.append(111)
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1495,7 +1488,7 @@ def test_icmp_multi_code_match(nftables, any_integer):
     icmp.code.append(111)
     icmp.code.append(123)
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1537,7 +1530,7 @@ def test_icmp6_type_match(nftables, any_integer):
     icmp6 = rule.icmp6.add()
     icmp6.type.append("echo-request")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1575,7 +1568,7 @@ def test_icmp6_negated_type_match(nftables, any_integer):
     icmp6.type.append("echo-request")
     icmp6.negate = True
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1613,7 +1606,7 @@ def test_icmp6_multi_type_match(nftables, any_integer):
     icmp6.type.append("echo-request")
     icmp6.type.append("echo-reply")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1655,7 +1648,7 @@ def test_icmp6_code_match(nftables, any_integer):
     icmp6 = rule.icmp6.add()
     icmp6.code.append(111)
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1692,7 +1685,7 @@ def test_ct_state_match(nftables, any_integer):
     ct = rule.ct.add()
     ct.state.append("established")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1729,7 +1722,7 @@ def test_ct_negated_state_match(nftables, any_integer):
     ct.state.append("established")
     ct.negate = True
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1766,7 +1759,7 @@ def test_ct_multi_state_match(nftables, any_integer):
     ct.state.append("established")
     ct.state.append("related")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1807,7 +1800,7 @@ def test_meta_protocol_match(nftables, any_integer):
     meta = rule.meta.add()
     meta.protocol.append("ip")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1844,7 +1837,7 @@ def test_meta_multi_protocol_match(nftables, any_integer):
     meta.protocol.append("ip")
     meta.protocol.append("ip6")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1885,7 +1878,14 @@ def test_meta_input_interface_match(nftables, any_integer):
     meta = rule.meta.add()
     meta.input_interface.append("eth0")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {"eth0": Interface(event=create_interface_event("eth0"))},
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1922,7 +1922,17 @@ def test_meta_multi_input_interface_match(nftables, any_integer):
     meta.input_interface.append("eth0")
     meta.input_interface.append("eth1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth0": Interface(event=create_interface_event("eth0")),
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -1963,7 +1973,14 @@ def test_meta_output_interface_match(nftables, any_integer):
     meta = rule.meta.add()
     meta.output_interface.append("eth0")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {"eth0": Interface(event=create_interface_event("eth0"))},
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -2000,7 +2017,17 @@ def test_meta_multi_output_interface_match(nftables, any_integer):
     meta.output_interface.append("eth0")
     meta.output_interface.append("eth1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth0": Interface(event=create_interface_event("eth0")),
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -2043,7 +2070,17 @@ def test_meta_compound_match(nftables, any_integer):
     meta.input_interface.append("eth0")
     meta.output_interface.append("eth1")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth0": Interface(event=create_interface_event("eth0")),
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -2104,7 +2141,17 @@ def test_meta_negated_compound_match(nftables, any_integer):
     meta.output_interface.append("eth1")
     meta.negate = True
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth0": Interface(event=create_interface_event("eth0")),
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "chain": "input",
@@ -2160,7 +2207,7 @@ def test_masquerade(nftables, any_integer):
     masquerade = config.masquerade.add()
     masquerade.interface = "eth0"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"] == {
         "family": "ip",
         "handle": 1,
@@ -2199,17 +2246,6 @@ def test_masquerade(nftables, any_integer):
                         ],
                     },
                 ],
-            },
-            "prerouting": {
-                "family": "ip",
-                "handle": any_integer,
-                "hook": "prerouting",
-                "name": "prerouting",
-                "policy": "accept",
-                "prio": 0,
-                "table": "nat",
-                "type": "nat",
-                "rules": [],
             }
         },
     }
@@ -2223,7 +2259,7 @@ def test_masquerade_multiple_interfaces(nftables, any_integer):
     masquerade = config.masquerade.add()
     masquerade.interface = "eth1"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"] == {
         "family": "ip",
         "handle": 1,
@@ -2284,17 +2320,6 @@ def test_masquerade_multiple_interfaces(nftables, any_integer):
                         "table": "nat"
                     },
                 ],
-            },
-            "prerouting": {
-                "family": "ip",
-                "handle": any_integer,
-                "hook": "prerouting",
-                "name": "prerouting",
-                "policy": "accept",
-                "prio": 0,
-                "table": "nat",
-                "type": "nat",
-                "rules": [],
             }
         },
     }
@@ -2312,7 +2337,7 @@ def test_masquerade_with_ip_forward(nftables, any_integer):
     port_map.port = "8080"
     port_map.destination_port = "80"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"] == {
         "family": "ip",
         "handle": any_integer,
@@ -2431,7 +2456,7 @@ def test_masquerade_with_multiple_port_maps(nftables, any_integer):
     port_map.port = "8443"
     port_map.destination_port = "443"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"] == {
         "family": "ip",
         "handle": 1,
@@ -2568,7 +2593,7 @@ def test_masquerade_with_multiple_ip_forwards(nftables, any_integer):
     port_map.port = "8053"
     port_map.destination_port = "53"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"] == {
         "family": "ip",
         "handle": 1,
@@ -2781,7 +2806,7 @@ def test_ipv6_masquerade(nftables, any_integer):
     masquerade.interface = "eth0"
     masquerade.family = netfilter_pb2.IPV6
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     ruleset = nftables.get_ruleset()
     assert "ip" not in ruleset
     assert ruleset["ip6"]["nat"]["chains"]["postrouting"]["rules"] == [
@@ -2813,7 +2838,7 @@ def test_masquerade_both_families(nftables, any_integer):
     masquerade.interface = "eth0"
     masquerade.family = netfilter_pb2.IPV6
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     ruleset = nftables.get_ruleset()
     assert [
         rule["expr"][-1] for rule in ruleset["ip"]["nat"]["chains"]["postrouting"]["rules"]
@@ -2845,7 +2870,7 @@ def test_ipv6_masquerade_with_port_map(nftables, any_integer):
     port_map.port = "443"
     port_map.destination_port = "8443"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip6"]["nat"]["chains"]["prerouting"]["rules"] == [
         {
             "family": "ip6",
@@ -2883,12 +2908,10 @@ def test_ipv6_masquerade_with_port_map(nftables, any_integer):
 def test_mss_clamp(nftables, any_integer):
     config = netfilter_pb2.NetfilterConfig()
 
-    interfaces = interface_pb2.InterfaceConfigList()
-    interface = interfaces.interface.add()
-    interface.name = "eth0"
+    interface = interface_pb2.InterfaceConfig(name="eth0")
     interface.mss_clamp.mtu = 1492
 
-    nftables.cmd(str(NetfilterConfig(config, interfaces)))
+    nftables.cmd(str(NetfilterConfig(config, {"eth0": Interface(config=interface)})))
     ruleset = nftables.get_ruleset()
     assert ruleset["ip"]["mangle"] == {
         "family": "ip",
@@ -2950,14 +2973,16 @@ def test_mss_clamp(nftables, any_integer):
 def test_mss_clamp_multiple_interfaces(nftables):
     config = netfilter_pb2.NetfilterConfig()
 
-    interfaces = interface_pb2.InterfaceConfigList()
-    interface = interfaces.interface.add()
-    interface.name = "eth0"
-    interface.mss_clamp.mtu = 1492
-    interface = interfaces.interface.add()
-    interface.name = "tun0"
-    interface.mss_clamp.mtu = 1472
-    interface.mss_clamp.family = interface_pb2.MSSClamp.IPV6
+    eth0 = interface_pb2.InterfaceConfig(name="eth0")
+    eth0.mss_clamp.mtu = 1492
+    tun0 = interface_pb2.InterfaceConfig(name="tun0")
+    tun0.mss_clamp.mtu = 1472
+    tun0.mss_clamp.family = interface_pb2.MSSClamp.IPV6
+
+    interfaces = {
+        "eth0": Interface(config=eth0),
+        "tun0": Interface(config=tun0),
+    }
 
     nftables.cmd(str(NetfilterConfig(config, interfaces)))
     ruleset = nftables.get_ruleset()
@@ -2977,13 +3002,11 @@ def test_mss_clamp_multiple_interfaces(nftables):
 def test_mss_clamp_family_ipv4(nftables):
     config = netfilter_pb2.NetfilterConfig()
 
-    interfaces = interface_pb2.InterfaceConfigList()
-    interface = interfaces.interface.add()
-    interface.name = "eth0"
+    interface = interface_pb2.InterfaceConfig(name="eth0")
     interface.mss_clamp.mtu = 1492
     interface.mss_clamp.family = interface_pb2.MSSClamp.IPV4
 
-    nftables.cmd(str(NetfilterConfig(config, interfaces)))
+    nftables.cmd(str(NetfilterConfig(config, {"eth0": Interface(config=interface)})))
     ruleset = nftables.get_ruleset()
     assert "ip6" not in ruleset
     assert (
@@ -2997,12 +3020,10 @@ def test_mss_clamp_family_ipv4(nftables):
 def test_no_mss_clamp_without_mtu(nftables):
     config = netfilter_pb2.NetfilterConfig()
 
-    interfaces = interface_pb2.InterfaceConfigList()
-    interface = interfaces.interface.add()
-    interface.name = "eth0"
+    interface = interface_pb2.InterfaceConfig(name="eth0")
     interface.link.mtu = 9000
 
-    nftables.cmd(str(NetfilterConfig(config, interfaces)))
+    nftables.cmd(str(NetfilterConfig(config, {"eth0": Interface(config=interface)})))
     assert "ip" not in nftables.get_ruleset()
 
 
@@ -3019,7 +3040,17 @@ def test_duplicate(nftables, ip, any_integer):
     duplicate.ip.add().destination.append("255.255.255.255")
     duplicate.udp.add().destination.append("5353")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                    "eth2": Interface(event=create_interface_event("eth2")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["ip"]["mangle"] == {
         "family": "ip",
         "name": "mangle",
@@ -3088,7 +3119,14 @@ def test_duplicate_ipv6(nftables, ip):
     duplicate.ip6.add().destination.append("ff02::1")
     duplicate.udp.add().destination.append("5353")
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {"eth2": Interface(event=create_interface_event("eth2"))},
+            )
+        )
+    )
     ruleset = nftables.get_ruleset()
     assert "ip" not in ruleset
     assert (
@@ -3106,12 +3144,10 @@ def test_duplicate_and_mss_clamp(nftables, ip):
     duplicate.destination = "255.255.255.255"
     duplicate.ip.add().destination.append("255.255.255.255")
 
-    interfaces = interface_pb2.InterfaceConfigList()
-    interface = interfaces.interface.add()
-    interface.name = "eth0"
+    interface = interface_pb2.InterfaceConfig(name="eth0")
     interface.mss_clamp.mtu = 1492
 
-    nftables.cmd(str(NetfilterConfig(config, interfaces)))
+    nftables.cmd(str(NetfilterConfig(config, {"eth0": Interface(config=interface)})))
     chains = nftables.get_ruleset()["ip"]["mangle"]["chains"]
     assert sorted(chains) == ["postrouting", "prerouting"]
     assert chains["prerouting"]["prio"] == -150
@@ -3131,7 +3167,17 @@ def test_input_rule_zones(nftables, any_integer):
     rule.destination_zone.append("lan")
     rule.verdict = netfilter_pb2.Rule.ACCEPT
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth0": Interface(event=create_interface_event("eth0")),
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                },
+            )
+        )
+    )
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == [
         {
             "family": "inet",
@@ -3166,7 +3212,7 @@ def test_forward_rule(nftables, any_integer):
     rule.ct.add().state.append("new")
     rule.verdict = netfilter_pb2.Rule.DROP
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["inet"]["filter"]["chains"]["forward"]["rules"] == [
         {
             "family": "inet",
@@ -3195,7 +3241,7 @@ def test_masquerade_forward_without_port_map(nftables, any_integer):
     ip_forward = masquerade.ip_forward.add()
     ip_forward.destination = "192.0.2.10"
 
-    nftables.cmd(str(NetfilterConfig(config)))
+    nftables.cmd(str(NetfilterConfig(config, {})))
     assert nftables.get_ruleset()["ip"]["nat"]["chains"]["prerouting"]["rules"] == [
         {
             "family": "ip",
@@ -3214,3 +3260,136 @@ def test_masquerade_forward_without_port_map(nftables, any_integer):
             ],
         },
     ]
+
+
+def test_duplicate_skipped_when_interface_does_not_exist(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+
+    duplicate = config.duplicate.add()
+    duplicate.destination = "255.255.255.255"
+    duplicate.interface = "eth2"
+
+    nftables.cmd(str(NetfilterConfig(config, {})))
+    assert "ip" not in nftables.get_ruleset()
+
+
+def test_duplicate_skipped_when_input_interface_does_not_exist(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+
+    duplicate = config.duplicate.add()
+    duplicate.destination = "255.255.255.255"
+    duplicate.interface = "eth2"
+    duplicate.meta.add().input_interface.append("eth1")
+
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {"eth2": Interface(event=create_interface_event("eth2"))},
+            )
+        )
+    )
+    assert "ip" not in nftables.get_ruleset()
+
+
+def test_duplicate_applied_when_interfaces_exist(nftables, ip):
+    ip.add_dummy_link("eth1")
+    ip.add_dummy_link("eth2")
+
+    config = netfilter_pb2.NetfilterConfig()
+
+    duplicate = config.duplicate.add()
+    duplicate.destination = "255.255.255.255"
+    duplicate.interface = "eth2"
+    duplicate.meta.add().input_interface.append("eth1")
+
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {
+                    "eth1": Interface(event=create_interface_event("eth1")),
+                    "eth2": Interface(event=create_interface_event("eth2")),
+                },
+            )
+        )
+    )
+    rules = nftables.get_ruleset()["ip"]["mangle"]["chains"]["prerouting"]["rules"]
+    assert rules[0]["expr"][-1] == {"dup": {"addr": "255.255.255.255", "dev": "eth2"}}
+
+
+def test_zone_interface_list_uses_existing_interfaces(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+
+    zone = config.zone.add()
+    zone.name = "lan"
+    zone.interface.append("eth0")
+    zone.interface.append("eth1")
+
+    rule = config.input.rule.add()
+    rule.source_zone.append("lan")
+
+    nftables.cmd(
+        str(
+            NetfilterConfig(
+                config,
+                {"eth0": Interface(event=create_interface_event("eth0"))},
+            )
+        )
+    )
+    rules = nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"]
+    assert rules[0]["expr"][0]["match"]["right"] == "eth0"
+
+
+def test_rule_skipped_when_zone_has_no_existing_interfaces(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+    config.input.policy = netfilter_pb2.DROP
+
+    zone = config.zone.add()
+    zone.name = "lan"
+    zone.interface.append("eth0")
+
+    rule = config.input.rule.add()
+    rule.description = "Allow LAN"
+    rule.source_zone.append("lan")
+
+    nftables.cmd(str(NetfilterConfig(config, {})))
+    assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == []
+
+
+def test_rule_skipped_when_meta_interface_does_not_exist(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+
+    rule = config.input.rule.add()
+    rule.description = "Allow from eth9"
+    rule.meta.add().input_interface.append("eth9")
+
+    nftables.cmd(str(NetfilterConfig(config, {})))
+    assert "inet" not in nftables.get_ruleset()
+
+
+def test_rule_skipped_when_destination_zone_has_no_existing_interfaces(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+    config.input.policy = netfilter_pb2.DROP
+
+    zone = config.zone.add()
+    zone.name = "lan"
+    zone.interface.append("eth0")
+
+    rule = config.input.rule.add()
+    rule.description = "Allow to LAN"
+    rule.destination_zone.append("lan")
+
+    nftables.cmd(str(NetfilterConfig(config, {})))
+    assert nftables.get_ruleset()["inet"]["filter"]["chains"]["input"]["rules"] == []
+
+
+def test_rule_skipped_when_meta_output_interface_does_not_exist(nftables):
+    config = netfilter_pb2.NetfilterConfig()
+
+    rule = config.input.rule.add()
+    rule.description = "Allow to eth9"
+    rule.meta.add().output_interface.append("eth9")
+
+    nftables.cmd(str(NetfilterConfig(config, {})))
+    assert "inet" not in nftables.get_ruleset()

@@ -74,7 +74,7 @@ class RPCClient(Provider):
 
     async def wait_connect(self):
         """
-        Wait for client to connect. If it is already connected, return immediately.
+        Wait until the client is connected.
         """
         await self.mqtt.wait_connect()
 

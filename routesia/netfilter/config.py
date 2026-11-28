@@ -1,12 +1,13 @@
 """
-routesia/interface/config.py - Netfilter config
+routesia/netfilter/config.py - Netfilter config
 """
-
-import logging
 
 from routesia.schema.v1 import interface_pb2, netfilter_pb2
 
-logger = logging.getLogger("netfilter")
+
+class SkipRule(Exception):
+    "Raised when a rule is not valid and should be skipped"
+    pass
 
 
 class Zone:
@@ -18,14 +19,17 @@ class Zone:
 
 
 class Rule:
+    family = "inet"
+
     verdict_map = {
         netfilter_pb2.Rule.Verdict.Value("ACCEPT"): "accept",
         netfilter_pb2.Rule.Verdict.Value("DROP"): "drop",
     }
 
-    def __init__(self, config, zones):
+    def __init__(self, config, zones, interfaces):
         self.config = config
         self.zones = zones
+        self.interfaces = interfaces
 
     def get_value_set(self, field):
         values = set()
@@ -48,22 +52,30 @@ class Rule:
             s += " "
         return s
 
-    def __str__(self):
+    def render(self):
         s = ""
 
-        zone_input_interfaces = set()
-        for zone_name in self.config.source_zone:
-            if zone_name in self.zones:
-                for interface in self.zones[zone_name].interfaces:
-                    zone_input_interfaces.add(interface)
+        zone_input_interfaces = {
+            name
+            for zone_name in self.config.source_zone
+            if zone_name in self.zones
+            for name in self.zones[zone_name].interfaces
+            if name in self.interfaces and self.interfaces[name].event is not None
+        }
+        if self.config.source_zone and not zone_input_interfaces:
+            raise SkipRule
         if zone_input_interfaces:
             s += self.make_rule_match("meta", "iifname", zone_input_interfaces, False)
 
-        zone_output_interfaces = set()
-        for zone_name in self.config.destination_zone:
-            if zone_name in self.zones:
-                for interface in self.zones[zone_name].interfaces:
-                    zone_output_interfaces.add(interface)
+        zone_output_interfaces = {
+            name
+            for zone_name in self.config.destination_zone
+            if zone_name in self.zones
+            for name in self.zones[zone_name].interfaces
+            if name in self.interfaces and self.interfaces[name].event is not None
+        }
+        if self.config.destination_zone and not zone_output_interfaces:
+            raise SkipRule
         if zone_output_interfaces:
             s += self.make_rule_match("meta", "oifname", zone_output_interfaces, False)
 
@@ -74,7 +86,6 @@ class Rule:
             s += ' comment "%s"' % self.config.description
 
         return s
-
 
     def make_matches(self):
         s = ""
@@ -139,17 +150,23 @@ class Rule:
             )
 
         for match in self.config.meta:
+            input_interfaces = {
+                name
+                for name in match.input_interface
+                if name in self.interfaces and self.interfaces[name].event is not None
+            }
+            if match.input_interface and not match.negate and not input_interfaces:
+                raise SkipRule
+            output_interfaces = {
+                name
+                for name in match.output_interface
+                if name in self.interfaces and self.interfaces[name].event is not None
+            }
+            if match.output_interface and not match.negate and not output_interfaces:
+                raise SkipRule
+            s += self.make_rule_match("meta", "iifname", input_interfaces, match.negate)
             s += self.make_rule_match(
-                "meta",
-                "iifname",
-                self.get_value_set(match.input_interface),
-                match.negate,
-            )
-            s += self.make_rule_match(
-                "meta",
-                "oifname",
-                self.get_value_set(match.output_interface),
-                match.negate,
+                "meta", "oifname", output_interfaces, match.negate
             )
             s += self.make_rule_match(
                 "meta", "protocol", self.get_value_set(match.protocol), match.negate
@@ -158,74 +175,126 @@ class Rule:
         return s
 
 
-class MasqueradeRule:
+class MasqueradeRule(Rule):
     def __init__(self, config):
-        self.config = config
+        super().__init__(config, {}, {})
 
-    def __str__(self):
+    @property
+    def family(self):
+        return "ip6" if self.config.family == netfilter_pb2.IPV6 else "ip"
+
+    def render(self):
         return f'meta oifname "{self.config.interface}" masquerade'
 
 
-class PortForwardRule:
-    def __init__(self, interface, family, config):
-        self.interface = interface
-        self.family = family
-        self.config = config
-        if family == "ip6":
-            self.protocol_match = "ip6 nexthdr"
-            self.dnat = "dnat ip6 addr . port"
-            self.dnat_to = "dnat ip6 to"
-        else:
-            self.protocol_match = "ip protocol"
-            self.dnat = "dnat ip addr . port"
-            self.dnat_to = "dnat to"
+class PortForwardRule(Rule):
+    def __init__(self, masquerade, ip_forward):
+        super().__init__(masquerade, {}, {})
+        self.ip_forward = ip_forward
 
-    def __str__(self):
+    @property
+    def family(self):
+        return "ip6" if self.config.family == netfilter_pb2.IPV6 else "ip"
+
+    def render(self):
+        if self.config.family == netfilter_pb2.IPV6:
+            protocol_match = "ip6 nexthdr"
+            dnat = "dnat ip6 addr . port"
+            dnat_to = "dnat ip6 to"
+        else:
+            protocol_match = "ip protocol"
+            dnat = "dnat ip addr . port"
+            dnat_to = "dnat to"
+
         rules = []
 
-        if self.config.port_map:
+        if self.ip_forward.port_map:
             udp_ports = {}
             tcp_ports = {}
             sctp_ports = {}
-            for port_map in self.config.port_map:
+            for port_map in self.ip_forward.port_map:
                 if port_map.protocol == netfilter_pb2.IPForwardProtocol.TCP:
-                    tcp_ports[port_map.port] = port_map.destination_port if port_map.destination_port else port_map.port
+                    tcp_ports[port_map.port] = (
+                        port_map.destination_port
+                        if port_map.destination_port
+                        else port_map.port
+                    )
                 if port_map.protocol == netfilter_pb2.IPForwardProtocol.UDP:
-                    udp_ports[port_map.port] = port_map.destination_port if port_map.destination_port else port_map.port
+                    udp_ports[port_map.port] = (
+                        port_map.destination_port
+                        if port_map.destination_port
+                        else port_map.port
+                    )
                 if port_map.protocol == netfilter_pb2.IPForwardProtocol.SCTP:
-                    sctp_ports[port_map.port] = port_map.destination_port if port_map.destination_port else port_map.port
+                    sctp_ports[port_map.port] = (
+                        port_map.destination_port
+                        if port_map.destination_port
+                        else port_map.port
+                    )
             if udp_ports:
-                map = ", ".join([f"{port} : {self.config.destination} . {dest_port}" for port, dest_port in udp_ports.items()])
-                rules.append(f'iifname "{self.interface}" {self.protocol_match} udp {self.dnat} to udp dport map {{ {map} }}')
+                map = ", ".join(
+                    [
+                        f"{port} : {self.ip_forward.destination} . {dest_port}"
+                        for port, dest_port in udp_ports.items()
+                    ]
+                )
+                rules.append(
+                    f'iifname "{self.config.interface}" {protocol_match} udp {dnat} to udp dport map {{ {map} }}'
+                )
             if tcp_ports:
-                map = ", ".join([f"{port} : {self.config.destination} . {dest_port}" for port, dest_port in tcp_ports.items()])
-                rules.append(f'iifname "{self.interface}" {self.protocol_match} tcp {self.dnat} to tcp dport map {{ {map} }}')
+                map = ", ".join(
+                    [
+                        f"{port} : {self.ip_forward.destination} . {dest_port}"
+                        for port, dest_port in tcp_ports.items()
+                    ]
+                )
+                rules.append(
+                    f'iifname "{self.config.interface}" {protocol_match} tcp {dnat} to tcp dport map {{ {map} }}'
+                )
             if sctp_ports:
-                map = ", ".join([f"{port} : {self.config.destination} . {dest_port}" for port, dest_port in sctp_ports.items()])
-                rules.append(f'iifname "{self.interface}" {self.protocol_match} sctp {self.dnat} to sctp dport map {{ {map} }}')
+                map = ", ".join(
+                    [
+                        f"{port} : {self.ip_forward.destination} . {dest_port}"
+                        for port, dest_port in sctp_ports.items()
+                    ]
+                )
+                rules.append(
+                    f'iifname "{self.config.interface}" {protocol_match} sctp {dnat} to sctp dport map {{ {map} }}'
+                )
         else:
-            rules.append(f'iifname "{self.interface}" {self.dnat_to} {self.config.destination}')
+            rules.append(
+                f'iifname "{self.config.interface}" {dnat_to} {self.ip_forward.destination}'
+            )
 
         return "\n".join(rules)
 
 
-class MSSClampRule:
-    def __init__(self, interface, mss):
-        self.interface = interface
-        self.mss = mss
+class MSSClampRule(Rule):
+    def __init__(self, config, family):
+        super().__init__(config, {}, {})
+        self.family = family
 
-    def __str__(self):
+    def render(self):
+        overhead = 60 if self.family == "ip6" else 40
         return (
-            f'meta oifname "{self.interface}" tcp flags syn '
-            f"tcp option maxseg size set {self.mss}"
+            f'meta oifname "{self.config.name}" tcp flags syn '
+            f"tcp option maxseg size set {self.config.mss_clamp.mtu - overhead}"
         )
 
 
 class DuplicateRule(Rule):
-    def __init__(self, config):
-        super().__init__(config, {})
+    def __init__(self, config, interfaces):
+        super().__init__(config, {}, interfaces)
 
-    def __str__(self):
+    @property
+    def family(self):
+        return "ip6" if self.config.family == netfilter_pb2.IPV6 else "ip"
+
+    def render(self):
+        if self.config.interface:
+            interface = self.interfaces.get(self.config.interface)
+            if interface is None or interface.event is None:
+                raise SkipRule
         s = self.make_matches()
         s += "dup to %s" % self.config.destination
         if self.config.interface:
@@ -260,7 +329,16 @@ class Chain:
         return s
 
     def add_rule(self, rule):
-        self.rules.append(rule)
+        try:
+            rendered = rule.render()
+        except SkipRule:
+            return
+        if rendered:
+            self.rules.append(rendered)
+
+    @property
+    def should_exist(self):
+        return bool(self.rules) or self.policy == "drop"
 
 
 class Table:
@@ -281,13 +359,30 @@ class Table:
 
 
 class NetfilterConfig:
-    def __init__(self, config, interfaces=None):
+    def __init__(self, config, interfaces):
         self.config = config
         self.interfaces = interfaces
         self.zones = {}
-        self.masquerade_interfaces = {}
         self.tables = {}
+        self.chains = {}
         self.load()
+
+    def add_chain(
+        self,
+        family,
+        table,
+        name,
+        chaintype="filter",
+        priority=0,
+        policy=netfilter_pb2.ACCEPT,
+    ):
+        self.chains[(family, table, name)] = Chain(
+            name,
+            chaintype,
+            name,
+            priority,
+            "drop" if policy == netfilter_pb2.DROP else "accept",
+        )
 
     def __str__(self):
         s = "flush ruleset\n\n"
@@ -299,102 +394,74 @@ class NetfilterConfig:
         return bool(self.tables)
 
     def load(self):
-        for zone_config in self.config.zone:
-            self.zones[zone_config.name] = Zone(zone_config)
-
-        for masquerade in self.config.masquerade:
-            if masquerade.family == netfilter_pb2.IPV6:
-                family = "ip6"
-            else:
-                family = "ip"
-
-            if (family, "nat") not in self.tables:
-                nat_table = Table("nat", family)
-                self.tables[(family, "nat")] = nat_table
-                nat_table.add_chain(
-                    Chain("prerouting", "nat", "prerouting", 0, "accept")
-                )
-                nat_table.add_chain(
-                    Chain("postrouting", "nat", "postrouting", 100, "accept")
-                )
-
-            nat_table = self.tables[(family, "nat")]
-            nat_table.chains["postrouting"].add_rule(MasqueradeRule(masquerade))
-
-            for ip_forward in masquerade.ip_forward:
-                nat_table.chains["prerouting"].add_rule(
-                    PortForwardRule(masquerade.interface, family, ip_forward)
-                )
-
-        input_policy = (
-            "drop" if self.config.input.policy == netfilter_pb2.DROP else "accept"
-        )
-        forward_policy = (
-            "drop" if self.config.forward.policy == netfilter_pb2.DROP else "accept"
-        )
-
-        if (
-            self.config.input.rule
-            or self.config.forward.rule
-            or input_policy == "drop"
-            or forward_policy == "drop"
-        ):
-            filter_table = Table("filter", "inet")
-
-            input_chain = Chain("input", "filter", "input", 0, input_policy)
-            for rule_config in self.config.input.rule:
-                input_chain.add_rule(Rule(rule_config, self.zones))
-            filter_table.add_chain(input_chain)
-
-            forward_chain = Chain("forward", "filter", "forward", 0, forward_policy)
-            for rule_config in self.config.forward.rule:
-                forward_chain.add_rule(Rule(rule_config, self.zones))
-            filter_table.add_chain(forward_chain)
-
-            self.tables[("inet", "filter")] = filter_table
-
+        self.zones = {
+            zone_config.name: Zone(zone_config) for zone_config in self.config.zone
+        }
+        self.add_chain("inet", "filter", "input", policy=self.config.input.policy)
+        self.add_chain("inet", "filter", "forward", policy=self.config.forward.policy)
         for family in ("ip", "ip6"):
-            duplicates = []
-            for duplicate_config in self.config.duplicate:
-                if (duplicate_config.family == netfilter_pb2.IPV6) == (family == "ip6"):
-                    duplicates.append(duplicate_config)
+            self.add_chain(family, "nat", "prerouting", chaintype="nat")
+            self.add_chain(
+                family, "nat", "postrouting", chaintype="nat", priority=100
+            )
+            self.add_chain(family, "mangle", "prerouting", priority="mangle")
+            self.add_chain(family, "mangle", "postrouting")
 
-            mss_clamps = self.get_mss_clamps(family)
+        self.add_input_rules()
+        self.add_forward_rules()
+        self.add_masquerade_rules()
+        self.add_port_forward_rules()
+        self.add_duplicate_rules()
+        self.add_mss_clamp_rules()
 
-            if not duplicates and not mss_clamps:
+        for chain_id, chain in self.chains.items():
+            if chain.should_exist:
+                family, table_name = chain_id[:2]
+                table = self.tables.setdefault(
+                    (family, table_name), Table(table_name, family)
+                )
+                table.add_chain(chain)
+
+    def add_input_rules(self):
+        for rule_config in self.config.input.rule:
+            self.chains[("inet", "filter", "input")].add_rule(
+                Rule(rule_config, self.zones, self.interfaces)
+            )
+
+    def add_forward_rules(self):
+        for rule_config in self.config.forward.rule:
+            self.chains[("inet", "filter", "forward")].add_rule(
+                Rule(rule_config, self.zones, self.interfaces)
+            )
+
+    def add_masquerade_rules(self):
+        for masquerade in self.config.masquerade:
+            rule = MasqueradeRule(masquerade)
+            self.chains[(rule.family, "nat", "postrouting")].add_rule(rule)
+
+    def add_port_forward_rules(self):
+        for masquerade in self.config.masquerade:
+            for ip_forward in masquerade.ip_forward:
+                rule = PortForwardRule(masquerade, ip_forward)
+                self.chains[(rule.family, "nat", "prerouting")].add_rule(rule)
+
+    def add_duplicate_rules(self):
+        for duplicate_config in self.config.duplicate:
+            rule = DuplicateRule(duplicate_config, self.interfaces)
+            self.chains[(rule.family, "mangle", "prerouting")].add_rule(rule)
+
+    def add_mss_clamp_rules(self):
+        for interface in self.interfaces.values():
+            if interface.config is None:
                 continue
-
-            mangle_table = Table("mangle", family)
-            self.tables[(family, "mangle")] = mangle_table
-
-            if duplicates:
-                prerouting = Chain("prerouting", "filter", "prerouting", "mangle", "accept")
-                mangle_table.add_chain(prerouting)
-                for duplicate_config in duplicates:
-                    prerouting.add_rule(DuplicateRule(duplicate_config))
-
-            if mss_clamps:
-                postrouting = Chain("postrouting", "filter", "postrouting", 0, "accept")
-                mangle_table.add_chain(postrouting)
-                for interface, mss in mss_clamps:
-                    postrouting.add_rule(MSSClampRule(interface, mss))
-
-    def get_mss_clamps(self, family):
-        clamps = []
-        if self.interfaces is None:
-            return clamps
-        if family == "ip6":
-            offset = 60
-        else:
-            offset = 40
-
-        for interface in self.interfaces.interface:
-            clamp = interface.mss_clamp
+            clamp = interface.config.mss_clamp
             if not clamp.mtu:
                 continue
-            if clamp.family == interface_pb2.MSSClamp.IPV4 and family != "ip":
-                continue
-            if clamp.family == interface_pb2.MSSClamp.IPV6 and family != "ip6":
-                continue
-            clamps.append((interface.name, clamp.mtu - offset))
-        return clamps
+            families = ["ip", "ip6"]
+            if clamp.family == interface_pb2.MSSClamp.IPV4:
+                families = ["ip"]
+            elif clamp.family == interface_pb2.MSSClamp.IPV6:
+                families = ["ip6"]
+            for family in families:
+                rule = MSSClampRule(interface.config, family)
+                self.chains[(rule.family, "mangle", "postrouting")].add_rule(rule)
