@@ -6,7 +6,9 @@ from ipaddress import ip_address, ip_interface
 
 from routesia.dhcp.client.events import DHCPv4LeaseAcquired
 from routesia.interface.events import PPPoELinkDown, PPPoELinkUp
+from routesia.rtnetlink.events import InterfaceAddEvent, InterfaceRemoveEvent
 from routesia.route.provider import RouteProvider
+from routesia.schema.v1 import config_pb2
 
 
 class FakeTable:
@@ -87,3 +89,37 @@ async def test_pppoe_link_down_uses_configured_table():
 
     assert custom.pppoe_links == [("pppoe0", 6)]
     assert main.pppoe_links == []
+
+
+def make_route_config(destination, interface):
+    config = config_pb2.Config()
+    config.route.table.add(name="main", id=254)
+    route = config.route.table[0].route.add(destination=destination)
+    route.nexthop.add(interface=interface)
+    return config
+
+
+def route_destinations(ip):
+    return {route["dst"] for route in ip.get_routes()}
+
+
+async def test_configured_route_is_reinstalled_when_link_is_recreated(
+    ip, service, config_provider, route_provider
+):
+    ip.add_dummy_link("enp2s0")
+    await service.wait_for_event(InterfaceAddEvent, ifname="enp2s0")
+    ip.set_link("enp2s0", "up")
+    await service.wait_for_event(InterfaceAddEvent, ifname="enp2s0")
+    config_provider.data.CopyFrom(make_route_config("10.1.2.0/24", "enp2s0"))
+    route_provider.handle_config_change(config_provider.data)
+    assert "10.1.2.0/24" in route_destinations(ip)
+
+    ip.delete_link("enp2s0")
+    await service.wait_for_event(InterfaceRemoveEvent, ifname="enp2s0")
+    assert "10.1.2.0/24" not in route_destinations(ip)
+
+    ip.add_dummy_link("enp2s0")
+    await service.wait_for_event(InterfaceAddEvent, ifname="enp2s0")
+    ip.set_link("enp2s0", "up")
+    await service.wait_for_event(InterfaceAddEvent, ifname="enp2s0")
+    assert "10.1.2.0/24" in route_destinations(ip)

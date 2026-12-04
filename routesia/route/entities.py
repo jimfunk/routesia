@@ -3,6 +3,7 @@ routesia/route/route.py - Route support
 """
 
 import errno
+from enum import IntEnum
 from ipaddress import (
     IPv4Address,
     IPv4Network,
@@ -15,7 +16,7 @@ import logging
 from pyroute2 import NetlinkError
 
 from routesia.dhcp.client.events import DHCPv4LeasePreinit
-from routesia.schema.v1.route_pb2 import RouteState
+from routesia.schema.v1 import route_pb2
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ RT_SCOPE_SITE = 200
 RT_SCOPE_LINK = 253
 RT_SCOPE_HOST = 254
 RT_SCOPE_NOWHERE = 255
+
+
+class RouteState(IntEnum):
+    WAITING = route_pb2.RouteState.State.WAITING
+    INSTALLED = route_pb2.RouteState.State.INSTALLED
 
 
 class TableEntity:
@@ -84,7 +90,7 @@ class TableEntity:
         for destination, route in self.routes.items():
             if gateway not in destination:
                 continue
-            for candidate in route.state.nexthop:
+            for candidate in route.kernel_state.nexthop:
                 if not candidate.interface:
                     continue
                 if nexthop.interface and candidate.interface != nexthop.interface:
@@ -179,15 +185,10 @@ class TableEntity:
             )
         self.routes[event.destination].handle_add_event(event)
 
-        # Check for dependent routes since they may be insertable now
+        # A route that appeared may make another route installable
         for route in self.routes.values():
-            if route.config and not route.state.present:
-                for nexthop in route.config.nexthop:
-                    if (
-                        nexthop.gateway
-                        and ip_address(nexthop.gateway) in event.destination
-                    ):
-                        route.apply()
+            if route.config and route.state != RouteState.INSTALLED:
+                route.apply()
 
     def handle_route_remove_event(self, event):
         if event.destination in self.routes:
@@ -198,45 +199,139 @@ class TableEntity:
 
     def handle_interface_add(self, event):
         self.interfaces.add(event.ifname)
-
-        # Check for dependent routes since they may be insertable now
+        # Routes may be waiting for the interface, or for its ifindex
         for route in self.routes.values():
-            if route.config and not route.state.present:
-                for nexthop in route.config.nexthop:
-                    if not nexthop.gateway and nexthop.interface == event.ifname:
-                        route.apply()
-
-        for route in self.dynamic_routes.get(event.ifname, {}).values():
-            if route.route_args is None:
+            route.apply()
+        for routes in self.dynamic_routes.values():
+            for route in routes.values():
                 route.apply()
 
     def handle_interface_remove(self, event):
         self.interfaces.remove(event.ifname)
+        for route in self.routes.values():
+            route.apply()
+        for routes in self.dynamic_routes.values():
+            for route in routes.values():
+                route.apply()
 
 
 class RouteEntity:
+    """
+    A route in a table.
+
+    The kernel has a route of its own accord after any configuration change, so
+    the install state and the kernel's view are separate: ``state`` is whether
+    this entity has put the route in the kernel, ``kernel_state`` is what the
+    kernel has.
+
+    This operates as a state machine::
+
+        WAITING -> apply() -> INSTALLED
+        WAITING -> apply() -> WAITING
+        INSTALLED -> apply() -> INSTALLED
+        INSTALLED -> apply() -> WAITING
+        INSTALLED -> remove() -> WAITING
+        INSTALLED -> handle_remove_event() -> WAITING -> apply()
+    """
+
     def __init__(self, iproute, table: TableEntity, destination):
         super().__init__()
         self.config = None
         self.table = table
         self.destination = destination
         self.iproute = iproute
-        self.ifindex = None
-        self.carrier = False
-        self.state = RouteState()
+        self.state: RouteState = RouteState.WAITING
+        self.kernel_state = route_pb2.RouteState()
         self.route_args = None
 
+    @property
+    def insertable(self):
+        """
+        Returns whether the route can be inserted
+        """
+        if self.config is None:
+            return False
+        if not all(self.table.nexthop_accessible(n) for n in self.config.nexthop):
+            return False
+        return all(
+            not n.interface or n.interface in self.iproute.interface_name_map
+            for n in self.config.nexthop
+        )
+
+    def get_route_args(self):
+        kwargs = {
+            "table": self.table.id,
+            "dst": str(self.destination),
+            "proto": PROTO_ID,
+        }
+        if len(self.config.nexthop) == 1:
+            nexthop = self.config.nexthop[0]
+            if nexthop.gateway:
+                kwargs["gateway"] = nexthop.gateway
+            if nexthop.interface:
+                kwargs["oif"] = self.iproute.interface_name_map[nexthop.interface]
+        elif self.config.nexthop:
+            multipath = []
+            for nexthop in self.config.nexthop:
+                nexthop_args = {}
+                if nexthop.gateway:
+                    nexthop_args["gateway"] = nexthop.gateway
+                if nexthop.interface:
+                    nexthop_args["oif"] = self.iproute.interface_name_map[
+                        nexthop.interface
+                    ]
+                multipath.append(nexthop_args)
+            kwargs["multipath"] = multipath
+        return kwargs
+
+    def apply(self):
+        if not self.insertable:
+            if self.state == RouteState.INSTALLED:
+                self.remove()
+            return
+
+        kwargs = self.get_route_args()
+        if self.state == RouteState.INSTALLED and kwargs == self.route_args:
+            return
+        self.install(kwargs)
+
+    def install(self, kwargs):
+        try:
+            self.iproute.iproute.route("replace", **kwargs)
+        except NetlinkError as e:
+            # A dynamic route from PPPoE may have been received before the interface
+            # exists or is up
+            if e.code not in (errno.ENETDOWN, errno.ENODEV, errno.ESRCH):
+                raise
+            logger.warning("Could not add route %s: %s" % (self.destination, e))
+            return
+        self.route_args = kwargs
+        self.state = RouteState.INSTALLED
+
+    def remove(self):
+        if self.state != RouteState.INSTALLED:
+            return
+        try:
+            self.iproute.iproute.route("delete", **self.route_args)
+        except NetlinkError as e:
+            # The kernel flushes routes when their interface goes away, so the
+            # route may already be gone by the time we are told about it
+            if e.code not in (errno.ENODEV, errno.ESRCH):
+                raise
+        self.route_args = None
+        self.state = RouteState.WAITING
+
     def handle_add_event(self, event):
-        self.state.present = True
-        self.state.table_id = self.table.id
-        self.state.destination = str(self.destination)
-        self.state.protocol = event.message["proto"]
-        self.state.scope = event.message["scope"]
+        self.kernel_state.present = True
+        self.kernel_state.table_id = self.table.id
+        self.kernel_state.destination = str(self.destination)
+        self.kernel_state.protocol = event.message["proto"]
+        self.kernel_state.scope = event.message["scope"]
         if "RTA_PREFSRC" in event.attrs:
-            self.state.preferred_source = event.attrs["RTA_PREFSRC"]
-        del self.state.nexthop[:]
+            self.kernel_state.preferred_source = event.attrs["RTA_PREFSRC"]
+        del self.kernel_state.nexthop[:]
         if "RTA_GATEWAY" in event.attrs or "RTA_OIF" in event.attrs:
-            nexthop = self.state.nexthop.add()
+            nexthop = self.kernel_state.nexthop.add()
             if "RTA_GATEWAY" in event.attrs:
                 nexthop.gateway = event.attrs["RTA_GATEWAY"]
             if "RTA_OIF" in event.attrs:
@@ -246,7 +341,7 @@ class RouteEntity:
         elif "RTA_MULTIPATH" in event.attrs:
             for message in event.attrs["RTA_MULTIPATH"]:
                 attrs = dict(message["attrs"])
-                nexthop = self.state.nexthop.add()
+                nexthop = self.kernel_state.nexthop.add()
                 nexthop.interface = self.iproute.get_interface_name_by_index(
                     message["oif"]
                 )
@@ -259,25 +354,16 @@ class RouteEntity:
         logger.debug(
             "Route %s removed from table %s" % (self.destination, self.table.id)
         )
-        self.state.Clear()
-        self.apply()
+        self.kernel_state.Clear()
+        if self.state == RouteState.INSTALLED:
+            self.route_args = None
+            self.state = RouteState.WAITING
+            self.apply()
 
     def handle_config_change(self, config):
         logger.debug("New route config in table %s:\n%s" % (self.table.id, config))
         self.config = config
         self.apply()
-
-    def remove(self):
-        if not self.route_args:
-            return
-        try:
-            self.iproute.iproute.route("delete", **self.route_args)
-        except NetlinkError as e:
-            # The kernel flushes routes when their interface goes away, so the
-            # route may already be gone by the time we are told about it
-            if e.code not in (errno.ENODEV, errno.ESRCH):
-                raise
-        self.route_args = None
 
     def handle_config_remove(self):
         logger.debug(
@@ -287,83 +373,10 @@ class RouteEntity:
         self.config = None
         self.remove()
 
-    def link(self, *args, **kwargs):
-        if "add" not in args:
-            kwargs["index"] = self.ifindex
-        return self.iproute.iproute.link(*args, **kwargs)
-
-    @property
-    def insertable(self):
-        """
-        Returns whether the route can be inserted
-        """
-        if self.config is None:
-            return False
-        for nexthop in self.config.nexthop:
-            if not self.table.nexthop_accessible(nexthop):
-                return False
-        return True
-
-    def apply(self):
-        if not self.insertable:
-            return
-
-        if self.config:
-            if self.state.nexthop != self.config.nexthop:
-                kwargs = {
-                    "table": self.table.id,
-                    "dst": str(self.destination),
-                    "proto": PROTO_ID,
-                }
-                if self.config.nexthop:
-                    if len(self.config.nexthop) == 1:
-                        nexthop = self.config.nexthop[0]
-                        if nexthop.gateway:
-                            kwargs["gateway"] = nexthop.gateway
-                        if nexthop.interface:
-                            if nexthop.interface not in self.iproute.interface_name_map:
-                                logger.warning(
-                                    "Unknown interface %s in route %s. Not applying."
-                                    % (nexthop.interface, self.destination)
-                                )
-                                return
-                            kwargs["oif"] = self.iproute.interface_name_map[
-                                nexthop.interface
-                            ]
-                    else:
-                        multipath = []
-                        for nexthop in self.config.nexthop:
-                            nexthop_args = {}
-                            if nexthop.gateway:
-                                nexthop_args["gateway"] = nexthop.gateway
-                            if nexthop.interface:
-                                if (
-                                    nexthop.interface
-                                    not in self.iproute.interface_name_map
-                                ):
-                                    logger.warning(
-                                        "Unknown interface %s in multipath route. Skipping."
-                                        % nexthop.interface
-                                    )
-                                    continue
-                                nexthop_args["oif"] = self.iproute.interface_name_map[
-                                    nexthop.interface
-                                ]
-                            multipath.append(nexthop_args)
-                        if not multipath:
-                            logger.warning(
-                                "No valid multipath nexthops in route %s. Not applying."
-                                % self.destination
-                            )
-                            return
-                        kwargs["multipath"] = multipath
-
-                self.iproute.iproute.route("replace", **kwargs)
-                self.route_args = kwargs
-
     def to_message(self, message):
         "Set message parameters from entity state"
-        message.CopyFrom(self.state)
+        message.CopyFrom(self.kernel_state)
+        message.state = self.state
 
 
 class DynamicRouteEntity(RouteEntity):
@@ -386,40 +399,30 @@ class DynamicRouteEntity(RouteEntity):
         """
         Returns whether the route can be inserted
         """
-        if self.gateway:
-            return self.interface in self.table.interfaces
-        return True
+        return (
+            self.interface in self.iproute.interface_name_map
+            and self.interface in self.table.interfaces
+        )
 
-    def apply(self):
-        if not self.insertable:
-            return
-
+    def get_route_args(self):
+        """
+        Returns the arguments to install the route
+        """
         kwargs = {
             "table": self.table.id,
             "dst": str(self.destination),
             "proto": PROTO_ID,
+            "oif": self.iproute.interface_name_map[self.interface],
         }
-        kwargs["oif"] = self.iproute.interface_name_map[self.interface]
         if self.gateway:
             kwargs["gateway"] = str(self.gateway)
         if self.prefsrc:
             kwargs["prefsrc"] = str(self.prefsrc)
-
         if not self.gateway:
             kwargs["scope"] = RT_SCOPE_LINK
-
-        try:
-            self.iproute.iproute.route("replace", **kwargs)
-        except NetlinkError as e:
-            # The link can still be down when the event carrying the address
-            # arrives. Leave the route unset so the next link event retries it.
-            if e.code not in (errno.ENETDOWN, errno.ENODEV, errno.ESRCH):
-                raise
-            logger.warning("Could not add route %s: %s" % (self.destination, e))
-            return
-        self.route_args = kwargs
+        return kwargs
 
     def to_message(self, message):
         "Set message parameters from entity state"
-        self.state.dynamic = True
+        self.kernel_state.dynamic = True
         super().to_message(message)

@@ -25,6 +25,7 @@ from routesia.netfilter.nftables import Nftables
 from routesia.netfilter.provider import NetfilterProvider
 from routesia.rpc import RPC
 from routesia.rpcclient import RPCClient
+from routesia.route.provider import RouteProvider
 from routesia.rtnetlink.provider import IPRouteProvider
 from routesia.schema.registry import SchemaRegistry
 from routesia.service import Service
@@ -177,6 +178,9 @@ class IP:
     def replace_route(self, destination, *args, **kwargs):
         logger.info(f"Replacing route {destination} {args} {kwargs}")
         return self._ip("route", "replace", destination, *args, **kwargs)
+
+    def get_routes(self, *args, **kwargs):
+        return self._ip("route", "show", *args, **kwargs)
 
     def delete_route(self, destination, *args, **kwargs):
         logger.info(f"Deleting route {destination} {args} {kwargs}")
@@ -616,6 +620,17 @@ def address_provider_deps(service, iproute_provider_deps, config_provider_deps, 
 @pytest.fixture
 def address_provider(service, address_provider_deps):
     return service.get_provider(AddressProvider)
+
+
+@pytest.fixture
+def route_provider_deps(service, iproute_provider_deps, config_provider_deps, rpc_deps):
+    service.add_provider(RouteProvider)
+    return True
+
+
+@pytest.fixture
+def route_provider(service, route_provider_deps):
+    return service.get_provider(RouteProvider)
 
 
 @pytest.fixture

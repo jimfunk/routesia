@@ -99,10 +99,8 @@ class IPRouteProvider(Provider):
                                     self.interface_map[event.ifindex] = event.ifname
                                     self.interface_name_map[event.ifname] = event.ifindex
                                 elif message['event'] == 'RTM_DELLINK':
-                                    pass
-                                    # TODO: Delayed remove in case other events occur
-                                    # if event.ifindex in self.interface_map:
-                                    #     del self.interface_map[event.ifindex]
+                                    self.interface_map.pop(event.ifindex, None)
+                                    self.interface_name_map.pop(event.ifname, None)
 
                                 service.publish_event(event)
                             else:

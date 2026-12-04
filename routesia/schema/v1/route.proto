@@ -53,6 +53,20 @@ message RouteTableConfigList {
 // State of a route
 //
 message RouteState {
+    // Install state
+    //
+    enum State {
+        // Not in the kernel. The route is installed once everything it depends
+        // on is known, and returns here when it is removed or a dependency goes
+        // away.
+        //
+        WAITING = 0;
+
+        // In the kernel
+        //
+        INSTALLED = 1;
+    }
+
     // Is present
     //
     bool present = 1;
@@ -84,6 +98,10 @@ message RouteState {
     // Next hops (gateways)
     //
     repeated routesia.route.RouteNextHop nexthop = 8;
+
+    // Install state
+    //
+    State state = 9;
 }
 
 // List of route states
